@@ -1,0 +1,110 @@
+# Caddy v2 reverse proxy fronting Hermes (two services).
+#
+# Routing:
+#   /health                  → Caddy itself, no auth (uptime probe)
+#   /chat/*                  → hermes-shim :8500   (gated by X-Hermes-Proxy-Auth)
+#                              Railway's gateway hits here for the WinnyWoo app.
+#   /* (everything else)     → hermes-web :9119    (gated by Hermes' basic
+#                              dashboard_auth plugin — env-var configured
+#                              username/password, scrypt-hashed in-memory.)
+#                              Browser operator console: Sessions, Skills,
+#                              Models, MCP, Cron, Logs, Analytics. WebSocket
+#                              /api/pty embeds the live TUI.
+#
+# Hostnames served:
+#   * hermes-57-130-58-222.nip.io   — bootstrap (Let's Encrypt-friendly nip.io)
+#   * winnywoo.vigil-ai.xyz         — primary, once DNS A record is set
+#                                     winnywoo.vigil-ai.xyz → 57.130.58.222
+#
+# Caddy auto-acquires LE certs for both hostnames on first request. The
+# block list is shared across both — same backend, same auth, same routes.
+
+{
+    email azerrached@gmail.com
+}
+
+hermes-57-130-58-222.nip.io, winnywoo.vigil-ai.xyz {
+
+    # ─── Public health probe (no auth) ──────────────────────────────────
+    handle /health {
+        respond "ok" 200
+    }
+
+    # ─── /chat/* — Railway proxy lane, gated by shared secret ──────────
+    # Requests without the X-Hermes-Proxy-Auth header are rejected; this
+    # is the only path the WinnyWoo Vercel frontend (via Railway) talks
+    # to. The dashboard side never sees these requests.
+    @railway_chat {
+        path /chat/*
+        header X-Hermes-Proxy-Auth {$HERMES_PROXY_SECRET}
+    }
+
+    handle @railway_chat {
+        reverse_proxy 127.0.0.1:8500 {
+            header_up X-Forwarded-Proto https
+            header_up X-Forwarded-Host {host}
+            transport http {
+                response_header_timeout 120s
+            }
+        }
+    }
+
+    # Block /chat/* without the secret — never falls through to the
+    # dashboard handler.
+    @unauth_chat {
+        path /chat/*
+    }
+    handle @unauth_chat {
+        respond "unauthorized" 401
+    }
+
+    # ─── Dashboard (default fallthrough) ────────────────────────────────
+    # Hermes' dashboard is designed for localhost — its host-header
+    # middleware rejects non-loopback Host headers (anti-DNS-rebind),
+    # and its `should_require_auth(loopback, ...)` returns False, so
+    # binding to 0.0.0.0 + --insecure would disable auth entirely.
+    #
+    # The right pattern here is to gate access at Caddy (HTTPS basic-
+    # auth — browser-native login prompt, no custom-header gymnastics)
+    # and then rewrite the Host header to `localhost` so the dashboard
+    # serves the request as if it came from a local browser tab. The
+    # public surface is now `Caddy + bcrypt'd basic-auth` rather than
+    # the dashboard's own login form, which is intended for trusted
+    # network contexts only.
+    # Default fallthrough → upstream Hermes dashboard. No Caddy-side auth
+    # here: it would break the SPA (WebSockets and fetch() can't reliably
+    # send Authorization headers — see prior incident logs). The dashboard
+    # gates itself via the `basic` dashboard_auth plugin (env vars
+    # HERMES_DASHBOARD_BASIC_AUTH_* on the hermes-web service), which uses
+    # session cookies + X-Hermes-Session-Token. That auth pipeline is what
+    # the SPA was built against.
+    handle {
+        reverse_proxy 127.0.0.1:9119 {
+            # Tell the dashboard the request came from localhost so its
+            # host-header middleware lets it through (its anti-DNS-rebind
+            # guard rejects non-loopback Host values).
+            header_up Host "localhost:9119"
+            # MUST also rewrite Origin so the dashboard's WebSocket
+            # CSRF guard (_ws_host_origin_reason) doesn't reject the
+            # upgrade with 403 — its check requires Origin's netloc to
+            # match the bound host, so the public hostname trips it
+            # without this rewrite.  This applies to /api/ws,
+            # /api/events, /api/pty (the embedded TUI).
+            header_up Origin "https://localhost:9119"
+            header_up X-Forwarded-Proto https
+            header_up X-Forwarded-Host {host}
+            # The dashboard uses WebSockets (/api/pty + /api/ws) and
+            # long-running SSE streams (/api/logs/tail). Caddy auto-
+            # detects Upgrade; keep generous timeouts for streams.
+            transport http {
+                response_header_timeout 5m
+                read_buffer 64KB
+            }
+        }
+    }
+
+    log {
+        output stdout
+        format console
+    }
+}

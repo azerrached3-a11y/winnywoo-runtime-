@@ -1,0 +1,114 @@
+# WinnyWoo Hermes — OVH deploy
+#
+# Three services on HOST network:
+#   * hermes-shim  →  uvicorn hermes_server:app  :8500
+#       The minimal FastAPI Railway uses for /chat/message + /chat/stream.
+#   * hermes-web   →  python -m hermes_cli.main web  :9119
+#       Upstream Hermes dashboard. Operator console — browse Sessions,
+#       Skills (winny:*), Models, MCP, Cron, Logs, Analytics, etc.
+#   * caddy        →  TLS termination + Let's Encrypt + path-based routing
+#
+# Host network sidesteps the embedded DNS resolver issue this OVH box has,
+# and lets Caddy reach Let's Encrypt directly through the host's DNS.
+#
+# Both Hermes services share the same image and the same persisted
+# `~/.hermes` directory — so a Skill created via the dashboard is
+# instantly available to the shim, and a session started over Railway
+# chat shows up in the dashboard's Sessions tab.
+#
+# Rebuild after Dockerfile/web/ changes:
+#   cd /opt/winnywoo && sudo DOCKER_BUILDKIT=1 docker build \
+#       --network=host -t winnywoo-hermes:latest \
+#       -f deploy/ovh/Dockerfile.hermes .
+#   sudo docker compose --env-file .env up -d --force-recreate
+
+services:
+  hermes-shim:
+    image: winnywoo-hermes:latest
+    container_name: winnywoo-hermes-shim
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    volumes:
+      - hermes_data:/root/.hermes
+      - winny_data:/app/data/.winny
+    # Keep workers=1 so AIAgent's in-memory session map stays coherent
+    # within the shim. Concurrent clients still get fair scheduling via
+    # asyncio + run_in_executor.
+    command:
+      - uvicorn
+      - hermes_server:app
+      - --host=127.0.0.1
+      - --port=8500
+      - --workers=1
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8500/health', timeout=3).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+
+  hermes-web:
+    image: winnywoo-hermes:latest
+    container_name: winnywoo-hermes-web
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    volumes:
+      - hermes_data:/root/.hermes
+      - winny_data:/app/data/.winny
+    # Upstream's CLI exposes `hermes dashboard` as the dashboard entry
+    # point. It serves the React/Vite bundle from hermes_cli/web_dist and
+    # all the /api/* routes the dashboard consumes. Auth is handled by
+    # Hermes' built-in dashboard_auth (login page at /login).
+    #
+    # --insecure   Bind to 127.0.0.1 (default) but allow non-loopback hosts.
+    #              We need it because Caddy on the same host reverse-proxies
+    #              to us; without --insecure the server refuses any binding
+    #              that could theoretically be public.
+    # --skip-build The web/ source isn't shipped in the runtime image
+    #              (multi-stage build copies web_dist/ only). --skip-build
+    #              tells the dashboard to serve the existing pre-built dist
+    #              instead of running npm at startup.
+    # --no-open    Server context — don't try to open a browser.
+    command:
+      - python
+      - -m
+      - hermes_cli.main
+      - dashboard
+      - --host=127.0.0.1
+      - --port=9119
+      - --skip-build
+      - --no-open
+      - --insecure
+    depends_on:
+      - hermes-shim
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9119/login', timeout=5).status in (200,302,303) else 1)"]
+      interval: 30s
+      timeout: 8s
+      start_period: 90s
+      retries: 3
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: winnywoo-caddy
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    environment:
+      HERMES_PROXY_SECRET: "${HERMES_PROXY_SECRET}"
+    depends_on:
+      - hermes-shim
+      - hermes-web
+
+volumes:
+  hermes_data:
+  winny_data:
+  caddy_data:
+  caddy_config:

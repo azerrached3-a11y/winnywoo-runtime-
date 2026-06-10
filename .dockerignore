@@ -1,0 +1,29 @@
+# Limit the build context — keep image build fast.
+**/.git
+**/.venv
+**/node_modules
+**/__pycache__
+**/.pytest_cache
+**/dist
+**/.next
+**/.idea
+**/.vscode
+deploy/ovh/.env
+
+# Heavy directories we explicitly don't want shipped to the image
+the-bureau
+backend
+backendv2
+frntendv2
+frontend
+docs/algorithms
+docs/adr
+
+# Skip Hermes' large optional bundles unless we actually use them
+hermes/optional-skills
+hermes/optional-mcps
+hermes/datagen-config-examples
+hermes/docker
+hermes/nix
+hermes/packaging
+hermes/scripts

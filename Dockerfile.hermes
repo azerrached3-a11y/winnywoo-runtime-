@@ -1,0 +1,140 @@
+# WinnyWoo / Hermes runtime + dashboard, multi-stage build.
+#
+# Stage 1 (web-builder): builds the upstream Hermes dashboard (web/) so the
+# final image only carries the compiled bundle, not node_modules.
+#
+# Stage 2 (runtime): Python 3.11 + vendored Hermes + our winny package +
+# pre-built web_dist.
+#
+# Two processes share this image at runtime (see docker-compose.yml):
+#   * hermes-shim  →  uvicorn hermes_server:app  :8500
+#       The minimal FastAPI we wrote. Railway's gateway calls it for
+#       /chat/message + /chat/stream (the WinnyWoo Trader app talks here).
+#   * hermes-web   →  python -m hermes_cli.main web  :9119
+#       Upstream's full dashboard (Sessions, Skills, Models, MCP, Cron,
+#       Logs, Analytics, ...). Operator console accessible in the browser.
+#
+# Build from repo root:
+#   sudo DOCKER_BUILDKIT=1 docker build --network=host \
+#       -t winnywoo-hermes:latest -f deploy/ovh/Dockerfile.hermes .
+
+# ─── Stage 1: build the React/Vite dashboard ────────────────────────────────
+FROM node:22-slim AS web-builder
+
+WORKDIR /web
+
+# package.json + lock first so layer caches when source changes only.
+COPY hermes/package.json hermes/package-lock.json* ./
+COPY hermes/web ./web
+
+# Workspace install at hermes/ root pulls only the `web` workspace.
+# --no-audit + --no-fund keep the install fast and quiet.
+RUN npm install --workspace web --no-audit --no-fund --loglevel=error
+
+# Build outputs to ../hermes_cli/web_dist/ (per upstream vite.config.ts).
+RUN mkdir -p hermes_cli/web_dist \
+    && npm run build --workspace web
+
+# After this stage, the compiled bundle lives at /web/hermes_cli/web_dist.
+
+
+# ─── Stage 2: Python runtime ────────────────────────────────────────────────
+FROM python:3.11-slim AS runtime
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    DEBIAN_FRONTEND=noninteractive
+
+# No apt-get — OVH build network can't reach Debian security repos reliably.
+# python:3.11-slim already ships ca-certificates. We don't need git at
+# runtime (Hermes pyproject has no VCS deps once vendored), and the
+# healthcheck uses Python stdlib instead of curl.
+
+WORKDIR /app
+
+# Copy the vendored Hermes + our package in
+COPY hermes /app/hermes
+COPY winny /app/winny
+COPY hermes_skills /app/hermes_skills
+COPY pyproject.toml /app/pyproject.toml
+COPY README.md /app/README.md
+
+# Drop the source `web/` from the runtime image — only the built dist is
+# needed there, and `node_modules` would balloon the image by ~280 MB.
+RUN rm -rf /app/hermes/web /app/hermes/node_modules /app/hermes/hermes_cli/web_dist
+
+# Bring the compiled dashboard bundle in from stage 1.
+COPY --from=web-builder /web/hermes_cli/web_dist /app/hermes/hermes_cli/web_dist
+
+# Install our winny package (registers mcp-algo / mcp-approval / etc.
+# console scripts via [project.scripts] in pyproject.toml)
+RUN pip install --upgrade pip \
+    && pip install -e "/app[crypto]" \
+    # Hermes runtime deps + web server deps. ptyprocess powers the
+    # dashboard /api/pty endpoint that streams the embedded TUI; without
+    # it the Chat tab in the browser would 500.
+    && pip install fastapi uvicorn[standard] httpx openai anyio pyyaml \
+        pydantic cryptography python-multipart ptyprocess websockets
+
+# Install Hermes itself. We do a direct pip-from-source install of the
+# vendored tree so the cli works (hermes, hermes-cli) and our config
+# stitching works.
+RUN if [ -f /app/hermes/pyproject.toml ]; then \
+        pip install -e /app/hermes ; \
+    elif [ -f /app/hermes/setup.py ]; then \
+        pip install -e /app/hermes ; \
+    fi
+
+# Pre-populate ~/.hermes with our persona files. The actual runtime will
+# still allow user overrides via the mounted volume.
+RUN mkdir -p /root/.hermes/skills \
+    && cp /app/hermes/winnywoo/persona/SOUL.md  /root/.hermes/SOUL.md \
+    && cp /app/hermes/winnywoo/persona/USER.md  /root/.hermes/USER.md \
+    && cp /app/hermes/winnywoo/persona/cli-config.yaml /root/.hermes/cli-config.yaml \
+    # Symlink our skills into the Hermes skill search path
+    && ln -sfn /app/hermes_skills/winny /root/.hermes/skills/winny
+
+# Bake the runtime baseline (model + providers + 4 MCP servers + the
+# winny:daily-scan cron) into /app/defaults/hermes/. The bootstrap
+# entrypoint copies these onto the persistent volume on first start
+# or when the volume is missing the WinnyWoo overlay. See
+# deploy/ovh/bootstrap-hermes.sh for the idempotency rules.
+COPY deploy/ovh/hermes-defaults/ /app/defaults/hermes/
+COPY deploy/ovh/bootstrap-hermes.sh /usr/local/bin/bootstrap-hermes.sh
+RUN chmod +x /usr/local/bin/bootstrap-hermes.sh \
+    # Also seed the image's /root/.hermes so a fresh volume gets the
+    # right state through Docker's volume-pre-population behaviour.
+    && cp /app/defaults/hermes/config.yaml /root/.hermes/config.yaml \
+    && mkdir -p /root/.hermes/cron \
+    && cp /app/defaults/hermes/cron/jobs.json /root/.hermes/cron/jobs.json
+
+# Per-MCP-server runtime data lives here (mounted as a volume in compose)
+RUN mkdir -p /app/data/.winny/keys /app/data/.winny/data \
+    && chmod 700 /app/data/.winny/keys
+
+# Both services expose:
+#   :8500  → hermes-shim   (Railway chat proxy lands here)
+#   :9119  → hermes-web    (upstream dashboard)
+EXPOSE 8500 9119
+
+# AGENTS.md in cwd gets auto-discovered by Hermes prompt builder
+COPY hermes/winnywoo/persona/AGENTS.md /app/AGENTS.md
+
+# Our FastAPI shim around Hermes' AIAgent. Hermes itself is a CLI-first
+# product; we run a thin HTTP server alongside it so Railway can proxy.
+COPY deploy/ovh/hermes_server.py /app/hermes_server.py
+
+# ENTRYPOINT idempotently overlays the WinnyWoo runtime config (model,
+# providers, MCP servers, cron jobs) onto the persistent /root/.hermes
+# volume before exec'ing the actual command. docker-compose's per-service
+# `command:` overrides CMD but still flows through this entrypoint, so
+# both hermes-shim (uvicorn) and hermes-web (dashboard) get bootstrapped.
+ENTRYPOINT ["/usr/local/bin/bootstrap-hermes.sh"]
+
+# Default to the shim. docker-compose overrides with `command:` to run
+# the dashboard side. Keeping the shim as default means `docker run
+# winnywoo-hermes` still produces a working Railway-compatible chat backend
+# for ad-hoc deploys.
+CMD ["uvicorn", "hermes_server:app", "--host", "127.0.0.1", "--port", "8500", "--workers", "1"]
